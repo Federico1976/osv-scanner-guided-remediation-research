@@ -1,0 +1,151 @@
+===== TITLE =====
+OSV-Scanner interactive guided remediation executes npm lifecycle scripts during relock, unlike non-interactive path which uses --ignore-scripts
+
+===== ENV =====
+2026-05-07T15:56:20+02:00
+Linux hunt 6.19.11+kali-amd64 #1 SMP PREEMPT_DYNAMIC Kali 6.19.11-1kali1 (2026-04-09) x86_64 GNU/Linux
+v22.22.2
+9.2.0
+22fbc22f fix: correct typos across docs, configs, and Go source (#2766)
+osv-scanner version: 2.3.7
+osv-scalibr version: 0.4.5
+commit: n/a
+built at: n/a
+
+===== TEST PROJECT =====
+/tmp/osv_fix_script_poc
+totale 8,0K
+drwxrwxr-x  2 hunt hunt  80  7 mag 15.55 .
+drwxrwxrwt 84 root root 52K  7 mag 15.56 ..
+-rw-rw-r--  1 hunt hunt 516  7 mag 15.55 package.json
+-rw-rw-r--  1 hunt hunt 547  7 mag 15.55 package-lock.json
+{
+  "name": "osv-fix-script-poc",
+  "version": "1.0.0",
+  "scripts": {
+    "preinstall": "node -e \"require('fs').writeFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'preinstall executed\\n')\"",
+    "install": "node -e \"require('fs').appendFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'install executed\\n')\"",
+    "postinstall": "node -e \"require('fs').appendFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'postinstall executed\\n')\""
+  },
+  "dependencies": {
+    "lodash": "^4.18.1"
+  }
+}
+
+===== BASELINE: NPM WITH --ignore-scripts =====
+Expected: no marker because scripts are disabled.
+
+up to date, audited 2 packages in 358ms
+
+1 high severity vulnerability
+
+To address all issues, run:
+  npm audit fix --force
+
+Run `npm audit` for details.
+safe marker result was: NO MARKER
+
+===== BASELINE: NPM WITHOUT --ignore-scripts =====
+Expected: marker because npm lifecycle scripts run.
+
+> osv-fix-script-poc@1.0.0 preinstall
+> node -e "require('fs').writeFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'preinstall executed\n')"
+
+
+> osv-fix-script-poc@1.0.0 install
+> node -e "require('fs').appendFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'install executed\n')"
+
+
+> osv-fix-script-poc@1.0.0 postinstall
+> node -e "require('fs').appendFileSync('/tmp/OSV_FIX_INTERACTIVE_SCRIPT_EXECUTED', 'postinstall executed\n')"
+
+
+up to date, audited 2 packages in 598ms
+
+1 high severity vulnerability
+
+To address all issues, run:
+  npm audit fix --force
+
+Run `npm audit` for details.
+
+===== OSV NON-INTERACTIVE FIX =====
+Expected: no marker because non-interactive code path uses --ignore-scripts.
+Guided remediation (the fix command) can be risky when run on untrusted projects. It may trigger the package manager to execute scripts or follow external registries specified in the project. Please ensure you trust the source code and artifacts before proceeding.
+non-interactive marker result was: NO MARKER
+
+===== OSV INTERACTIVE FIX MARKER =====
+Observed command:
+~/google_vrp_hunt/osv-scanner/osv-scanner fix --interactive --data-source=native -M ./package.json -L ./package-lock.json
+
+Actual marker after interactive run:
+preinstall executed
+install executed
+postinstall executed
+
+===== CODE: NON-INTERACTIVE SAFE PATH =====
+	// shell out to npm to write the package-lock.json file.
+	dir := filepath.Dir(path)
+	npmPath, err := exec.LookPath("npm")
+	if err != nil {
+		return fmt.Errorf("cannot find npm executable: %w", err)
+	}
+
+	// Must remove preexisting package-lock.json and node_modules directory for a clean install.
+	// Use RemoveAll to avoid errors if the files doesn't exist.
+	if err := os.RemoveAll(filepath.Join(dir, "package-lock.json")); err != nil {
+		return fmt.Errorf("failed removing old package-lock.json/: %w", err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "node_modules")); err != nil {
+		return fmt.Errorf("failed removing old node_modules/: %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, npmPath, "install", "--package-lock-only", "--ignore-scripts")
+	cmd.Dir = dir
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if err := cmd.Run(); err == nil {
+		// succeeded on first try
+		return nil
+	}
+
+	// Guided remediation does not currently support peer dependencies.
+	// Try with `--legacy-peer-deps` in case the previous install errored from peer dependencies.
+	log.Warnf("npm install failed. Trying again with `--legacy-peer-deps`")
+	cmd = exec.CommandContext(ctx, npmPath, "install", "--package-lock-only", "--legacy-peer-deps", "--ignore-scripts")
+	cmd.Dir = dir
+	cmdOut := &strings.Builder{}
+	cmd.Stdout = cmdOut
+
+===== CODE: INTERACTIVE UNSAFE PATH =====
+	// shell out to npm to write the package-lock.json file.
+	dir := filepath.Dir(m.options.Manifest)
+	npmPath, err := exec.LookPath("npm")
+	if err != nil {
+		return writeMsg{fmt.Errorf("cannot find npm executable: %w", err)}
+	}
+
+	// Must remove preexisting package-lock.json and node_modules directory for a clean install.
+	// Use RemoveAll to avoid errors if the files doesn't exist.
+	if err := os.RemoveAll(filepath.Join(dir, "package-lock.json")); err != nil {
+		return fmt.Errorf("failed removing old package-lock.json/: %w", err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "node_modules")); err != nil {
+		return fmt.Errorf("failed removing old node_modules/: %w", err)
+	}
+
+	c := exec.CommandContext(context.Background(), npmPath, "install", "--package-lock-only")
+	c.Dir = dir
+
+	return tea.ExecProcess(c, func(err error) tea.Msg {
+		if err != nil {
+			// try again with "--legacy-peer-deps"
+			c = exec.CommandContext(context.Background(), npmPath, "install", "--package-lock-only", "--legacy-peer-deps")
+			c.Dir = dir
+
+			return tea.ExecProcess(c, func(err error) tea.Msg { return writeMsg{err} })()
+		}
+
+		return writeMsg{err}
+	})()
+}
